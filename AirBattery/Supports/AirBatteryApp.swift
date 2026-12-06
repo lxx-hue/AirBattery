@@ -290,6 +290,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     let nc = NSWorkspace.shared.notificationCenter
     let deviceConnectQueue = DispatchQueue(label: "com.lihaoyun6.AirBattery.device-connect")
     var widgetRefreshTimer: Timer?
+    private var disconnectNotifications: [String: IOBluetoothUserNotification] = [:]
+
+    private func registerDisconnectIfNeeded(for device: IOBluetoothDevice) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard !device.isAppleDevice, UInt32(device.deviceClassMajor) == 4,
+              let rawAddr = device.addressString, !rawAddr.isEmpty else { return }
+        let mac = MagicBattery.normalizedMAC(rawAddr)
+        if let existing = disconnectNotifications.removeValue(forKey: mac) {
+            existing.unregister()
+        }
+        if let note = device.register(forDisconnectNotification: self, selector: #selector(deviceIsDisconnected(notification:fromDevice:))) {
+            disconnectNotifications[mac] = note
+        }
+    }
     
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse, withCompletionHandler completionHandler: @escaping () -> Void) {
         
@@ -427,6 +441,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         startTime = Date()
         nc.addObserver(self, selector: #selector(onDisplayWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
         IOBluetoothDevice.register(forConnectNotifications: self, selector: #selector(deviceIsConnected(notification:fromDevice:)))
+        if let devices = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] {
+            for device in devices where device.isConnected() {
+                registerDisconnectIfNeeded(for: device)
+            }
+        }
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleURLEvent(_:replyEvent:)), forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
         //if let window = NSApplication.shared.windows.first { window.close() }
         launchAtLogin = NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == "com.lihaoyun6.AirBatteryHelper" }
@@ -511,7 +530,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             }
             // Bootstrap Enhanced HID scan incrementally with a short initial window
             DispatchQueue.global().asyncAfter(deadline: .now() + 2) {
-                LogReader.shared.run(.bootstrap)
+                if BTDBattery.scanBluetoothLogs(trigger: .bootstrap) {
+                    AirBatteryModel.writeData()
+                    DispatchQueue.main.async {
+                        if widgetInterval != -1 { WidgetCenter.shared.reloadAllTimelines() }
+                    }
+                }
             }
         }
     }
@@ -521,6 +545,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         MousePowerInterest.shared.stop()
         MacPowerNotifications.shared.stop()
         widgetRefreshTimer?.invalidate()
+        for note in disconnectNotifications.values {
+            note.unregister()
+        }
+        disconnectNotifications.removeAll()
 
         _ = process(path: "/usr/bin/killall", arguments: ["idevicesyslog"])
     }
@@ -536,7 +564,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         MousePowerInterest.shared.rereadArmed()
         if readBTHID {
             DispatchQueue.global().asyncAfter(deadline: .now() + 10) {
-                LogReader.shared.run(.wake)
+                if BTDBattery.scanBluetoothLogs(trigger: .wake) {
+                    AirBatteryModel.writeData()
+                }
             }
         }
     }
@@ -550,8 +580,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         // (or released on) a background queue.
         guard let name = device.name, let macAdd = device.addressString else { return }
         let isAppleDevice = device.isAppleDevice
+        let deviceClassMajor = UInt32(device.deviceClassMajor)
         guard !AirBatteryModel.checkIfBlocked(name: name) else { return }
         print("ℹ️ \(name) (\(macAdd)) connected")
+
+        if !isAppleDevice && deviceClassMajor == 4 {
+            if Thread.isMainThread {
+                registerDisconnectIfNeeded(for: device)
+            } else {
+                let normalizedMAC = MagicBattery.normalizedMAC(macAdd)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self,
+                          let target = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice])?.first(where: {
+                              MagicBattery.normalizedMAC($0.addressString ?? "") == normalizedMAC
+                          }) else { return }
+                    self.registerDisconnectIfNeeded(for: target)
+                }
+            }
+        }
 
         // A dedicated serial queue coalesces the reconnect burst after wake,
         // so only one system_profiler scan/update runs at a time.
@@ -560,9 +606,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             //if !appleMacPrefix.contains(prefix) {
             if !isAppleDevice {
                 SPBluetoothDataModel.shared.refeshData { _ in
-                    LogReader.shared.run(.connect)
                     MagicBattery.shared.getIOBTBattery()
                     MagicBattery.shared.getOtherBTBattery()
+                    BTDBattery.scanBluetoothLogs(trigger: .connect)
+                    AirBatteryModel.writeData()
+                    DispatchQueue.main.async {
+                        if widgetInterval != -1 { WidgetCenter.shared.reloadAllTimelines() }
+                    }
+                    if AirBatteryModel.getByName(name) == nil {
+                        self.deviceConnectQueue.asyncAfter(deadline: .now() + 4) {
+                            MagicBattery.shared.getIOBTBattery()
+                            let updated = BTDBattery.scanBluetoothLogs(trigger: .connect)
+                            if updated || AirBatteryModel.getByName(name) != nil {
+                                AirBatteryModel.writeData()
+                                DispatchQueue.main.async {
+                                    if widgetInterval != -1 { WidgetCenter.shared.reloadAllTimelines() }
+                                }
+                            }
+                        }
+                    }
                 }
             } else {
                 if let device = AirBatteryModel.getByName(name) {
@@ -571,6 +633,34 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
                     }
                 } else {
                     SPBluetoothDataModel.shared.refeshData { _ in MagicBattery.shared.scanDevices() }
+                }
+            }
+        }
+    }
+
+    @objc func deviceIsDisconnected(notification: IOBluetoothUserNotification, fromDevice device: IOBluetoothDevice) {
+        notification.unregister()
+        guard let name = device.name, let macAdd = device.addressString else { return }
+        let isAppleDevice = device.isAppleDevice
+        let deviceClassMajor = UInt32(device.deviceClassMajor)
+        let normalizedMAC = MagicBattery.normalizedMAC(macAdd)
+
+        let clearNotification: () -> Void = {
+            _ = self.disconnectNotifications.removeValue(forKey: normalizedMAC)
+        }
+        if Thread.isMainThread {
+            clearNotification()
+        } else {
+            DispatchQueue.main.async(execute: clearNotification)
+        }
+
+        guard readBTHID, !isAppleDevice, deviceClassMajor == 4 else { return }
+        print("ℹ️ \(name) (\(macAdd)) disconnected")
+        if AirBatteryModel.removeDevice(name: name) {
+            deviceConnectQueue.async {
+                AirBatteryModel.writeData()
+                DispatchQueue.main.async {
+                    if widgetInterval != -1 { WidgetCenter.shared.reloadAllTimelines() }
                 }
             }
         }

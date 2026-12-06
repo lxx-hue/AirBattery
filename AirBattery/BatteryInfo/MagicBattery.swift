@@ -356,12 +356,34 @@ class MagicBattery {
         }
     }
     
-    private struct PairedDeviceSnapshot {
+    struct PairedDeviceSnapshot {
         let name: String?
         let address: String?
         let isConnected: Bool
         let isAppleDevice: Bool
         let batteryPercentSingle: Int?
+        let headsetBattery: Int?
+        let batteryPercentCombined: Int?
+        let deviceClassMajor: UInt32
+        let deviceClassMinor: UInt32
+    }
+
+    static func normalizedMAC(_ address: String) -> String {
+        return address.replacingOccurrences(of: "-", with: ":").uppercased()
+    }
+
+    static func fallbackDeviceType(major: UInt32, minor: UInt32) -> String {
+        if major == 4 {
+            if [4, 5, 8].contains(minor) { return "Speaker" }
+            return "Headphones"
+        }
+        if major == 5 {
+            if (minor & 0x10) != 0 { return "Keyboard" }
+            if (minor & 0x20) != 0 { return "Mouse" }
+            let sub = minor & 0x0F
+            if sub == 1 || sub == 2 { return "Gamepad" }
+        }
+        return "general_bt"
     }
 
     // IOBluetoothDevice is not thread-safe. Enumerate and read every property
@@ -375,7 +397,11 @@ class MagicBattery {
                     address: device.addressString,
                     isConnected: device.isConnected(),
                     isAppleDevice: device.isAppleDevice,
-                    batteryPercentSingle: device.getValue(forKey: "batteryPercentSingle") as? Int
+                    batteryPercentSingle: device.getValue(forKey: "batteryPercentSingle") as? Int,
+                    headsetBattery: device.getValue(forKey: "headsetBattery") as? Int,
+                    batteryPercentCombined: device.getValue(forKey: "batteryPercentCombined") as? Int,
+                    deviceClassMajor: UInt32(device.deviceClassMajor),
+                    deviceClassMinor: UInt32(device.deviceClassMinor)
                 )
             }
         }
@@ -383,18 +409,35 @@ class MagicBattery {
         return DispatchQueue.main.sync { readDevices() }
     }
 
+    func connectedNonAppleClassicDevices() -> [PairedDeviceSnapshot] {
+        return pairedDeviceSnapshots().filter { $0.isConnected && !$0.isAppleDevice }
+    }
+
     func getIOBTBattery() {
-        for device in pairedDeviceSnapshots() {
+        let snapshots = pairedDeviceSnapshots()
+        for device in snapshots {
             //let usb = device.getValue(forKey: "isPluggedOverUSB") as! Bool ?? false
 
             if device.isConnected && !device.isAppleDevice {
-                if let battery = device.batteryPercentSingle, let name = device.name, let address = device.address, battery != 0 {
-                    let type = getDeviceType(address.replacingOccurrences(of: "-", with: ":").uppercased(),"")
-                    AirBatteryModel.updateDevice(Device(deviceID: address, deviceType: type, deviceName: name, batteryLevel: battery, isCharging: 0, lastUpdate: Date().timeIntervalSince1970))
+                let candidates = [device.batteryPercentSingle, device.headsetBattery, device.batteryPercentCombined]
+                if let battery = candidates.compactMap({ $0 }).first(where: { (1...100).contains($0) }),
+                   let name = device.name,
+                   let address = device.address,
+                   !AirBatteryModel.checkIfBlocked(name: name) {
+                    let mac = MagicBattery.normalizedMAC(address)
+                    let rawType = getDeviceType(mac, "")
+                    let type = rawType.isEmpty
+                        ? MagicBattery.fallbackDeviceType(major: device.deviceClassMajor, minor: device.deviceClassMinor)
+                        : rawType
+                    AirBatteryModel.updateDevice(Device(deviceID: mac, deviceType: type, deviceName: name, batteryLevel: battery, isCharging: 0, lastUpdate: Date().timeIntervalSince1970))
                 }
                 //let left = device.getValue(forKey: "batteryPercentLeft") as? Int
                 //let right = device.getValue(forKey: "batteryPercentRight") as? Int
                 //let _case = device.getValue(forKey: "batteryPercentCase") as? Int
+            } else if !device.isConnected && !device.isAppleDevice && device.deviceClassMajor == 4 {
+                if let name = device.name, !name.isEmpty {
+                    AirBatteryModel.removeDevice(name: name)
+                }
             }
         }
     }

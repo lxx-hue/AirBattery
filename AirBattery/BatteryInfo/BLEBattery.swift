@@ -130,6 +130,11 @@ class BLEBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
     /// Already-connected BLE peripherals (e.g. Logitech BLE keyboards) don't advertise,
     /// so scanForPeripherals never sees them. Ask CoreBluetooth for connected devices
     /// exposing the Battery Service (0x180F) and read 2A19 like the native Batteries widget.
+    func isManagingBLEDevice(_ name: String) -> Bool {
+        if Thread.isMainThread { return bleDevicesLevel[name] != nil }
+        return DispatchQueue.main.sync { self.bleDevicesLevel[name] != nil }
+    }
+
     func readConnectedBatteryPeripherals() {
         guard centralManager.state == .poweredOn else { return }
         let now = Date().timeIntervalSince1970

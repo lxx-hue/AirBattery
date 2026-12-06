@@ -439,3 +439,48 @@ battery properties after a 0.4 second debounce. The measured non-public message
 type is not compared. The original Magic scan, phone/tablet/Watch polling, BLE
 interval, and 60 second widget timer are unchanged. See
 `docs/mac-accessory-power.md`.
+
+## Connected third-party Bluetooth headphone battery support
+
+Third-party Bluetooth headphones connected over HFP/AVRCP often report battery
+percentage only in `bluetoothd` logs (`CBPowerSource` / `Server.Core`) or in
+`IOBluetoothDevice.headsetBattery` / `batteryPercentCombined`, while leaving
+`batteryPercentSingle == 0`. On newer macOS releases, `CBStackDeviceMonitor`
+also redacts device names/addresses and omits battery readings, and `LogReader`
+timestamp formatting had a space before the timezone offset.
+
+### What changed
+
+- **`AirBattery/BatteryInfo/MagicBattery.swift`**: Extended
+  `PairedDeviceSnapshot` (read on the main thread) with `headsetBattery`,
+  `batteryPercentCombined`, `deviceClassMajor`, and `deviceClassMinor`. Added
+  `normalizedMAC(_:)`, `fallbackDeviceType(major:minor:)`, and
+  `connectedNonAppleClassicDevices()`. Updated `getIOBTBattery()` to read
+  `1...100` from `batteryPercentSingle` -> `headsetBattery` ->
+  `batteryPercentCombined`, infer a device type from Bluetooth CoD when
+  `minorType` is missing, and remove disconnected non-Apple audio devices via
+  `AirBatteryModel.removeDevice(name:)`.
+- **`AirBattery/Supports/Supports.swift`**: Added singular `"Headphone"` ->
+  `"headphones"` and `"AudioBatteryCase"` -> `"airpodspro.case.fill"` mappings in
+  `getDeviceIcon(_:)`, and fixed `LogReader` timestamp formatting to
+  `"yyyy-MM-dd HH:mm:ssZZZ"` (while keeping fallback parsing for the legacy
+  space-separated format).
+- **`AirBattery/BatteryInfo/BLEBattery.swift`**: Added thread-safe
+  `isManagingBLEDevice(_:)` so `BTDBattery` does not overwrite peripherals
+  already managed over CoreBluetooth GATT (`0x2A19`).
+- **`AirBattery/BatteryInfo/BTDBattery.swift`**: Added serialized, re-entrancy-safe
+  `scanBluetoothLogs(trigger:)` invoking `/usr/bin/nice -n 19 /usr/bin/log show
+  --style compact --last <window>` to parse `CBPowerSource` (`AcCa Headphone` /
+  `Battery -XX%`), `Server.Core` (`Battery changed:`), and legacy
+  `CBStackDeviceMonitor` entries whenever non-Apple classic Bluetooth audio
+  devices are connected, skipping Apple devices (`VID 0x004C`) and BLE-managed
+  devices and persisting updates to `data.json`.
+- **`AirBattery/BatteryInfo/AirBatteryModel.swift`**: Added lock-protected
+  `removeDevice(name:)` (including ` - Left` / ` - Right` / ` - Case` entries).
+- **`AirBattery/Supports/AirBatteryApp.swift`**: Registered/cleaned up
+  `IOBluetoothDevice` disconnect notifications on the main thread and wired
+  bootstrap, screen wake, `deviceIsConnected` (with a 4 s retry), and
+  `deviceIsDisconnected` triggers to `scanBluetoothLogs`, `writeData()`, and
+  `WidgetCenter.shared.reloadAllTimelines()`.
+- **`AirBattery/Supports/logReader.sh`**: Fixed BSD `grep` regex from
+  `grep -o "\d*"` to `grep -Eo "[0-9]+"`.

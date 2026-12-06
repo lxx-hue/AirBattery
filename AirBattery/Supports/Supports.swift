@@ -36,6 +36,12 @@ class LogReader {
     private let fmt: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ssZZZ"
+        return f
+    }()
+    private let legacyFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd HH:mm:ss ZZZZZ"
         return f
     }()
@@ -79,7 +85,7 @@ class LogReader {
             let t = Date(timeIntervalSinceNow: -20*60)
             return fmt.string(from: t)
         }
-        if let prev = fmt.date(from: lastTS) {
+        if let prev = fmt.date(from: lastTS) ?? legacyFmt.date(from: lastTS) {
             return fmt.string(from: prev.addingTimeInterval(-2))
         }
         return nil
@@ -617,8 +623,10 @@ func getDeviceIcon(_ d: Device) -> String {
         return "computermouse.fill"
     case "Gamepad":
         return "gamecontroller.fill"
-    case "Headphones", "Headset":
+    case "Headphones", "Headphone", "Headset":
         return "headphones"
+    case "AudioBatteryCase":
+        return "airpodspro.case.fill"
     case "Speaker":
         return "hifispeaker.fill"
     case "ApplePencil":

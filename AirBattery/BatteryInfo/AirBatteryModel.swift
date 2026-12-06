@@ -134,6 +134,16 @@ class AirBatteryModel {
             }
         }
     }
+
+    @discardableResult
+    static func removeDevice(name: String) -> Bool {
+        devicesLock.lock()
+        defer { devicesLock.unlock() }
+        let partNames: Set<String> = [name, name + " 🄻", name + " 🅁", name + " (Case)".local]
+        let before = storedDevices.count
+        storedDevices.removeAll { partNames.contains($0.deviceName) }
+        return storedDevices.count != before
+    }
     
     static func getBlackList() -> [Device] {
         let blackList = (ud.object(forKey: "blackList") ?? []) as! [String]
